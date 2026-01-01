@@ -1,0 +1,155 @@
+#include <Arduino.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+#include <IRremoteESP8266.h>
+#include <IRsend.h>
+#include <IRrecv.h>
+#include <IRutils.h>
+
+// --- ハードウェア構成 ---
+const uint16_t kIrLedPin = 25;   // 送信LED
+const uint16_t kIrRecvPin = 32;  // 受信センサ
+// ※ピン27は液晶画面用として予約（干渉注意） [cite: 2025-12-30]
+
+IRsend irsend(kIrLedPin);
+IRrecv irrecv(kIrRecvPin);
+decode_results results;
+
+// --- BLE設定 ---
+#define SERVICE_UUID        "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
+#define CHARACTERISTIC_UUID "beb5483e-36e1-4688-b7f5-ea07361b26a8"
+BLECharacteristic *pCharacteristic;
+bool deviceConnected = false;
+
+struct IRCommandSet {
+    const char* name;
+    uint64_t power;   // c=1
+    uint64_t vol_up;  // c=2 (Temp+ / 風量+)
+    uint64_t vol_down;// c=3 (Temp- / 首振り)
+    uint64_t select;  // c=4 (決定 / 風量)
+    uint64_t menu;    // c=5 (戻る / タイマー)
+    uint64_t input;   // c=6
+    uint16_t bits;
+    decode_type_t type;
+};
+
+IRCommandSet irMaster[100]; 
+
+// --- HTML(v25ipad.html.txt)の全ボタンと同期させたデータ定義 ---
+void setupMasterData() {
+    [span_0](start_span)// t1: 国内主要[span_0](end_span)
+    irMaster[0] = {"SONY", 0xA90, 0x490, 0xC90, 0xA80, 0x070, 0x0B0, 12, SONY};
+    irMaster[1] = {"PANA", 0x40040100BCBD, 0x400401000405, 0x400401008485, 0x400401002B2A, 0x400401000203, 0x40040100A0A1, 48, PANASONIC};
+    irMaster[2] = {"SHARP", 0x41A2, 0x4222, 0x4122, 0x42A2, 0x4322, 0x4322, 15, SHARP};
+    irMaster[3] = {"TOSHIBA", 0x2FD807F, 0x2FD58A7, 0x2FD7887, 0x2FDF00F, 0x2FD38C7, 0x2FDF00F, 32, NEC};
+    irMaster[4] = {"MIT_TV", 0xCB32, 0xCB22, 0xCB42, 0xCB82, 0xCB12, 0xCB02, 32, NEC};
+
+    [span_1](start_span)// t2: グローバル[span_1](end_span)
+    irMaster[5] = {"LG_TV", 0x20DF10EF, 0x20DF40BF, 0x20DFC03F, 0x20DF22DD, 0x20DF14EB, 0x20DFF00F, 32, NEC};
+    irMaster[6] = {"SAMSUNG", 0xE0E040BF, 0xE0E0E01F, 0xE0E0D02F, 0xE0E016E9, 0xE0E006F9, 0xE0E0807F, 32, SAMSUNG};
+    irMaster[7] = {"HISENSE", 0xFDB04F, 0xFD0BF4, 0xFD22DD, 0xFD52AD, 0xFD12ED, 0xFD32CD, 32, NEC};
+    irMaster[10] = {"FUNAI", 0xB54A, 0xB52A, 0xB53A, 0xB51A, 0xB50A, 0xB55A, 32, NEC};
+    irMaster[11] = {"IRIS", 0x1FEA05F, 0x1FE10EF, 0x1FE906F, 0x1FED02F, 0x1FE50AF, 0x1FE30CF, 32, NEC};
+
+    [span_2](start_span)// t7: 空調/エアコン[span_2](end_span)
+    irMaster[30] = {"DAIKIN", 0x11, 0x0, 0x0, 0x0, 0x0, 0x0, 160, DAIKIN}; // 電源のみ
+    irMaster[31] = {"MIT_AC", 0x23CB2601, 0x23CB2602, 0x23CB2603, 0x23CB2604, 0, 0, 32, MITSUBISHI};
+    irMaster[32] = {"GREE", 0x1000050, 0x1000060, 0x1000070, 0, 0, 0, 32, GREE};
+    irMaster[35] = {"DYSON", 0x411, 0x412, 0x413, 0x0, 0x0, 0x0, 16, NEC};
+
+    [span_3](start_span)// t4: 業務用/PJ[span_3](end_span)
+    irMaster[20] = {"EPSON", 0x414404FB, 0, 0, 0x414400FF, 0x414406F9, 0x4144807F, 32, NEC};
+    irMaster[40] = {"NEC_SIG", 0x183021DF, 0x183041BF, 0x1830C13F, 0, 0, 0x183011EF, 32, NEC};
+    irMaster[41] = {"BENQ", 0x4CB2, 0, 0, 0, 0, 0x4CB3, 16, NEC};
+
+    [span_4](start_span)// t8: 特権/電子戦[span_4](end_span)
+    irMaster[50] = {"LG_FAC", 0xFB, 0, 0, 0, 0, 0, 32, NEC};
+    irMaster[51] = {"SAM_SVC", 0x08, 0, 0, 0, 0, 0, 32, SAMSUNG};
+    irMaster[90] = {"JAMMER", 0xFFFFFFFF, 0, 0, 0, 0, 0, 64, UNKNOWN};
+}
+
+void executeSyncIR(int m, int c) {
+    [span_5](start_span)// 💀 全システム強制終了モード (m=99)[span_5](end_span)
+    if (m == 99) {
+        Serial.println("SYS_KILL: RUNNING 10s BURST");
+        unsigned long start = millis();
+        while (millis() - start < 10000) {
+            irsend.enableIROut(38);
+            irsend.mark(500);
+            irsend.space(500);
+            yield(); // Watchdogリセット防止
+        }
+        return;
+    }
+
+    if (m < 0 || m >= 100) return;
+    IRCommandSet target = irMaster[m];
+    uint64_t code = 0;
+
+    switch(c) {
+        case 1: code = target.power; break;
+        case 2: code = target.vol_up; break;
+        case 3: code = target.vol_down; break;
+        case 4: code = target.select; break;
+        case 5: code = target.menu; break;
+        case 6: code = target.input; break;
+    }
+
+    if (code != 0) {
+        Serial.print("SENDING: "); Serial.println(target.name);
+        if (target.type == UNKNOWN) {
+            irsend.enableIROut(38);
+            irsend.mark(10000); // 連続信号
+        } else {
+            irsend.send(target.type, code, target.bits);
+        }
+    }
+}
+
+// --- 以下、BLE・メインロジック ---
+class SyncCallbacks: public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic *pC) {
+        std::string val = pC->getValue();
+        if (val.length() >= 2) { 
+            executeSyncIR((int)val[0], (int)val[1]); 
+        }
+    }
+};
+
+class ServerSync: public BLEServerCallbacks {
+    void onConnect(BLEServer* pS) { deviceConnected = true; Serial.println("IPAD CONNECTED."); }
+    void onDisconnect(BLEServer* pS) { deviceConnected = false; Serial.println("IPAD DISCONNECTED."); pS->getAdvertising()->start(); }
+};
+
+void setup() {
+    Serial.begin(115200);
+    setupMasterData();
+    irsend.begin();
+    irrecv.enableIRIn();
+
+    BLEDevice::init("V27_ULTIMATE_BT"); 
+    BLEServer *pS = BLEDevice::createServer();
+    pS->setCallbacks(new ServerSync());
+    BLEService *pSv = pS->createService(SERVICE_UUID);
+    pCharacteristic = pSv->createCharacteristic(CHARACTERISTIC_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY);
+    pCharacteristic->setCallbacks(new SyncCallbacks());
+    pCharacteristic->addDescriptor(new BLE2902());
+    pSv->start();
+    pS->getAdvertising()->start();
+    Serial.println("V27 FUSION PRO SYSTEM ONLINE.");
+}
+
+void loop() {
+    if (irrecv.decode(&results)) {
+        String hex = uint64ToString(results.value, 16);
+        if (deviceConnected) {
+            pCharacteristic->setValue(hex.c_str());
+            pCharacteristic->notify();
+        }
+        Serial.print("RX: "); Serial.println(hex);
+        irrecv.resume();
+    }
+    delay(100);
+}
